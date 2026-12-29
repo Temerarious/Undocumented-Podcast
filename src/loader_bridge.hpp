@@ -3,7 +3,6 @@
 #include <vise.h>
 
 #include <windows.h>
-#include <xinput.h>
 
 #include <cstdint>
 #include <string>
@@ -47,12 +46,11 @@ struct EntityHandle {
 // Game native helpers (verified the base title 1.0.2.1 native IDs).
 EntityHandle native_player_ped_id();
 EntityHandle native_get_vehicle_ped_is_using(EntityHandle ped);
-uint32_t native_get_player_radio_station_hash();
-// Returns 1 if local player's radio (car or portable) is on, 0 if explicitly off, -1 if unavailable.
-int native_get_local_player_radio_is_on();
+// The radio of a car, or of a person carrying the portable one.
+uint32_t native_entity_radio_station(EntityHandle entity);
+bool native_entity_radio_is_on(EntityHandle entity);
+// The player's radio, whatever it is, is on and tuned to this station.
+bool native_player_radio_plays(uint32_t station);
 void native_set_entity_radio_volume(EntityHandle entity, float volume, bool flag);
-
-// Unified gamepad state (uses ViceHook's merged SDL3/XInput pad when available, falls back to XInput).
-bool loader_get_pad_state(WORD& buttons, BYTE& lt, BYTE& rt);
 
 } // namespace ubpod

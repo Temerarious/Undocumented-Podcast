@@ -11,8 +11,12 @@ namespace {
 // Verified the base title 1.0.2.1 native IDs (from VISE SDK vise_natives.hpp / ViceHook natives.h)
 constexpr uint64_t kNativePlayerPedId              = 0x6471F11FF69D8A77ULL;
 constexpr uint64_t kNativeGetVehiclePedIsUsing     = 0xE5D157829F6B52FEULL;
+// The two the game's own On Demand code asks, for the car and the portable radio alike
+constexpr uint64_t kNativeGetEntityRadioStation    = 0x383462BD52AD0E50ULL;
+constexpr uint64_t kNativeIsEntityRadioOn          = 0x2D6C7D8A73506B74ULL;
+// The same two for the player, whatever the radio is
 constexpr uint64_t kNativeGetPlayerRadioHash       = 0x0329D4DB2FC4C2D5ULL;
-constexpr uint64_t kNativeGetLocalPlayerRadioIsOn  = 0x5B3F2FC4B516FABCULL;
+constexpr uint64_t kNativeIsPlayerRadioOn          = 0x5B3F2FC4B516FABCULL;
 constexpr uint64_t kNativeSetEntityRadioVolume     = 0x3ABE57D595F9AD3FULL;
 
 // ViceHook dynamic function table (resolved via GetProcAddress on ViceHook.dll)
@@ -171,41 +175,45 @@ EntityHandle native_get_vehicle_ped_is_using(EntityHandle ped) {
     return {};
 }
 
-uint32_t native_get_player_radio_station_hash() {
+namespace {
+
+// Calls a native that takes at most an entity (and one false when it wants a flag) and returns 32 bits.
+uint32_t call_u32(uint64_t native, const EntityHandle* entity = nullptr, bool with_flag = false) {
+    if (entity && !entity->valid()) return 0;
     const auto kind = loader_kind();
     if (kind == LoaderKind::Vise && g_vise) {
         vise::Host h(g_vise);
         vise::NativeCall call;
-        if (h.invoke_native(kNativeGetPlayerRadioHash, call) == VISE_OK) {
-            return static_cast<uint32_t>(call.ctx.returns[0]);
-        }
-        return 0;
+        if (entity) call.push_handle(vise::NativeHandle{entity->lo, entity->hi});
+        if (with_flag) call.push_bool(false);
+        return h.invoke_native(native, call) == VISE_OK ? static_cast<uint32_t>(call.ctx.returns[0]) : 0;
     }
-    if (kind == LoaderKind::ViceHook && g_vh.nativeInit && g_vh.nativeCall) {
-        g_vh.nativeInit(kNativeGetPlayerRadioHash);
-        uint64_t* r = g_vh.nativeCall();
+    if (kind == LoaderKind::ViceHook && g_vh.nativeInit && g_vh.nativePush64 && g_vh.nativeCall) {
+        if (g_vh.nativeExists && !g_vh.nativeExists(native)) return 0;
+        g_vh.nativeInit(native);
+        if (entity) {
+            g_vh.nativePush64(entity->lo);
+            g_vh.nativePush64(entity->hi);
+        }
+        if (with_flag) g_vh.nativePush64(0);
+        const uint64_t* r = g_vh.nativeCall();
         return r ? static_cast<uint32_t>(r[0]) : 0;
     }
     return 0;
 }
 
-int native_get_local_player_radio_is_on() {
-    const auto kind = loader_kind();
-    if (kind == LoaderKind::Vise && g_vise) {
-        vise::Host h(g_vise);
-        vise::NativeCall call;
-        if (h.invoke_native(kNativeGetLocalPlayerRadioIsOn, call) == VISE_OK) {
-            return call.ctx.returns[0] != 0 ? 1 : 0;
-        }
-        return -1;
-    }
-    if (kind == LoaderKind::ViceHook && g_vh.nativeInit && g_vh.nativeCall) {
-        if (g_vh.nativeExists && !g_vh.nativeExists(kNativeGetLocalPlayerRadioIsOn)) return -1;
-        g_vh.nativeInit(kNativeGetLocalPlayerRadioIsOn);
-        uint64_t* r = g_vh.nativeCall();
-        return r ? (r[0] != 0 ? 1 : 0) : -1;
-    }
-    return -1;
+} // namespace
+
+uint32_t native_entity_radio_station(EntityHandle entity) {
+    return call_u32(kNativeGetEntityRadioStation, &entity);
+}
+
+bool native_entity_radio_is_on(EntityHandle entity) {
+    return call_u32(kNativeIsEntityRadioOn, &entity, true) != 0;
+}
+
+bool native_player_radio_plays(uint32_t station) {
+    return call_u32(kNativeIsPlayerRadioOn) != 0 && call_u32(kNativeGetPlayerRadioHash) == station;
 }
 
 void native_set_entity_radio_volume(EntityHandle entity, float volume, bool flag) {
@@ -228,43 +236,6 @@ void native_set_entity_radio_volume(EntityHandle entity, float volume, bool flag
         g_vh.nativePush64(flag ? 1ULL : 0ULL);
         (void)g_vh.nativeCall();
     }
-}
-
-bool loader_get_pad_state(WORD& buttons, BYTE& lt, BYTE& rt) {
-    buttons = 0;
-    lt = 0;
-    rt = 0;
-    if (loader_kind() == LoaderKind::ViceHook && g_vh.getPadState) {
-        VhPad p{};
-        if (g_vh.getPadState(&p)) {
-            buttons = p.buttons;
-            lt = p.leftTrigger;
-            rt = p.rightTrigger;
-            return true;
-        }
-    }
-    // Dynamic XInput fallback (no hard xinput1_4.dll import required)
-    using XInputGetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
-    static XInputGetStateFn fn = []() -> XInputGetStateFn {
-        for (const wchar_t* dll : {L"xinput1_4.dll", L"xinput9_1_0.dll", L"xinput1_3.dll"}) {
-            if (HMODULE m = LoadLibraryW(dll)) {
-                if (auto p = reinterpret_cast<XInputGetStateFn>(GetProcAddress(m, "XInputGetState")))
-                    return p;
-            }
-        }
-        return nullptr;
-    }();
-    if (!fn) return false;
-    XINPUT_STATE st{};
-    for (DWORD i = 0; i < 4; ++i) {
-        if (fn(i, &st) == ERROR_SUCCESS) {
-            buttons = st.Gamepad.wButtons;
-            lt = st.Gamepad.bLeftTrigger;
-            rt = st.Gamepad.bRightTrigger;
-            return true;
-        }
-    }
-    return false;
 }
 
 } // namespace ubpod

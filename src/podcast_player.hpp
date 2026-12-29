@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <functional>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -50,6 +52,7 @@ public:
     void prev_episode();
     void select_episode(size_t zero_based_idx);
     void seek_relative(double delta_sec);
+    void seek_to(double position_sec);
     void set_volume(int percent);
     int volume() const { return volume_.load(std::memory_order_relaxed); }
 
@@ -68,6 +71,10 @@ private:
     bool ensure_tools();
     void refresh_playlist_from_youtube();
     bool use_playlist(const std::string& text);
+    std::string address_of(const std::string& video_id) const;
+    void forget_address(const std::string& video_id);
+    void load_addresses();
+    size_t find_addresses(const std::vector<std::string>& ids, const std::function<bool()>& cancelled);
     bool stream_episode(const Episode& ep, double start_sec, uint64_t expected_gen);
     std::wstring cached_audio_path(const std::string& video_id) const;
     void cache_episode_background(const std::string& video_id);
@@ -95,6 +102,9 @@ private:
 
     std::thread setup_thr_;
     std::thread play_thr_;
+
+    mutable std::mutex addr_mu_;
+    std::map<std::string, std::string> addresses_; // video id -> where its audio is
 };
 
 } // namespace ubpod

@@ -4,6 +4,7 @@
 // (named, numbered, and in chronological release order) directly into the base title's ON DEMAND podcast
 // menu purely in memory without modifying any base game files or adding anything to the FM RADIO row.
 
+#include "safe_copy.hpp"
 #include "game_hooks.hpp"
 #include "playlist.hpp"
 
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -44,16 +46,36 @@ constexpr uint8_t kDictPrologue[14] = {
 constexpr uintptr_t kSongTextRva          = 0x4C0BBD0;
 constexpr uintptr_t kArtistTextRva        = 0x4C0BD00;
 constexpr uintptr_t kStationOfRva         = 0x4C08790;
-constexpr uintptr_t kTrackListUnlockedRva = 0x4C06480; // AUDIO::_IS_RADIO_STATION_TRACK_LIST_UNLOCKED impl
+// The native's published name says "unlocked", but it answers true when the track list is LOCKED: it tests
+// bit 0 of the list's flags, which LOCK_RADIO_STATION_TRACK_LIST sets and UNLOCK_... clears. The On Demand
+// script skips every episode it answers true for, and drops a podcast that has none left.
+constexpr uintptr_t kTrackListLockedRva   = 0x4C06480;
 constexpr uintptr_t kAddTrackListRva      = 0x4C10370; // AUDIO::_ADD_RADIO_STATION_TRACK_LIST impl
+// What the On Demand script asks a station about, so that its own menu can follow and control playback
+constexpr uintptr_t kClearTrackListsRva   = 0x4C0E150; // void (station)
+constexpr uintptr_t kCurrentTrackRva      = 0x4C08F20; // uint32_t* (out, station)
+constexpr uintptr_t kTrackDurationRva     = 0x4C08F70; // float (station)
+constexpr uintptr_t kTrackPositionRva     = 0x4C08E80; // float (station)
+constexpr uintptr_t kSkipSecondsRva       = 0x4C029F0; // bool (station, float seconds)
+constexpr uintptr_t kSeekToRva            = 0x4C02A60; // bool (station, float seconds)
+// Script native 0x2D6C7D8A73506B74, "is this entity's radio on". The On Demand script asks it about the radio in
+// use: the car, or the portable radio, which is an object of its own.
+constexpr uintptr_t kEntityRadioOnRva     = 0x4BF3FF0;
+constexpr uint8_t kEntityRadioOnPrologue[10] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x38, 0x83, 0x79, 0x10, 0x00};
 
 constexpr uint8_t kSongPrologue[17] = {
     0x56, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8B, 0x01, 0x48,
     0x8B, 0x49, 0x08, 0x48, 0x89, 0x44, 0x24, 0x28
 };
 constexpr uint8_t kStationOfPrologue[8] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x58, 0x48, 0x89};
-constexpr uint8_t kTrackListUnlockedPrologue[9] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCA};
+constexpr uint8_t kTrackListLockedPrologue[9] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0x89, 0xD6, 0x89, 0xCA};
 constexpr uint8_t kAddTrackListPrologue[10] = {0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30};
+constexpr uint8_t kClearTrackListsPrologue[13] = {0x48, 0x83, 0xEC, 0x28, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x9B, 0xEC, 0xF4, 0x05};
+constexpr uint8_t kCurrentTrackPrologue[16] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x0D, 0xC8, 0x3E, 0xF5, 0x05};
+constexpr uint8_t kTrackDurationPrologue[18] = {0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x75, 0x3E, 0xF5};
+constexpr uint8_t kTrackPositionPrologue[18] = {0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x65, 0x3F, 0xF5};
+constexpr uint8_t kSkipSecondsPrologue[18] = {0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0xF5, 0xA3, 0xF5};
+constexpr uint8_t kSeekToPrologue[18] = {0x48, 0x83, 0xEC, 0x38, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20, 0x89, 0xCA, 0x48, 0x8B, 0x0D, 0x85, 0xA3, 0xF5};
 
 // ---- scrProgram v0x6F On Demand bytecode hook (script 0x5B5EEFFE, 1.0.2.1) -------------
 constexpr uintptr_t kProgPostLoadRva = 0x3E09470;
@@ -72,7 +94,7 @@ constexpr uint32_t kPatchSiteLen           = 7u;
 constexpr uint32_t kReturnOff              = 0x219A40u;
 constexpr uint8_t  kPatchSiteExpected[7]   = {0xB1, 0xB3, 0x85, 0xBE, 0xA2, 0x03, 0xC1};
 
-// VM operand affine cipher constants (verified from VIbe.exe 0x143DE264B):
+// VM operand affine cipher constants (verified in the title's program at 0x143DE264B):
 // decrypt: ((b ^ kEncXor[i]) * 0x6D) & 0xFF
 // encrypt: ((p * 0x65) & 0xFF) ^ kEncXor[i]  (0x6D * 0x65 == 1 mod 256)
 constexpr uint8_t  kEncXor[8]   = {0x85, 0x94, 0xA7, 0xB6, 0xC1, 0xD0, 0xE3, 0xF2};
@@ -105,6 +127,26 @@ std::atomic<size_t> g_ep_count{0};
 // Active On Demand episode selection
 std::atomic<int>  g_active_ondemand_ep{-1};
 std::atomic<int>  g_pending_select_ep{-1};
+std::atomic<bool> g_pick_open{false};        // the queue was cleared and nothing of ours was picked since
+
+// Playback, as the player last reported it; and what the game's menu asked of it
+std::atomic<float> g_play_pos{0.0f};
+std::atomic<float> g_play_dur{0.0f};
+std::mutex g_seek_mx;
+SeekRequest g_seek;                          // guarded by g_seek_mx
+
+EpisodeProvider g_episode_provider = nullptr;
+
+// The last radios the game's scripts asked about, newest first
+std::mutex g_radio_mx;
+EntityHandle g_radios[8];
+
+// A script native's call: its arguments, its results, and a count that is negative when only its hash is wanted
+struct ScriptCall {
+    const uint64_t* args;
+    uint64_t* results;
+    int32_t count;
+};
 
 // Text hook state
 // Layout in g_text_mem (512 KB):
@@ -139,17 +181,29 @@ constexpr size_t kOffEpSubStrs      = 0x23000;
 using DictLookupFn        = void*(__fastcall*)(uint32_t dict, uint32_t hash);
 using TextImplFn          = uint32_t(__fastcall*)(const uint64_t* entity);
 using StationOfFn         = uintptr_t(__fastcall*)(uint32_t* station, const uint64_t* entity);
-using TrackListUnlockedFn = uint8_t(__fastcall*)(uint32_t station, uint32_t track_hash);
+using TrackListLockedFn   = uint8_t(__fastcall*)(uint32_t station, uint32_t track_hash);
 using AddTrackListFn      = void(__fastcall*)(uint32_t station, uint32_t track_hash, uint8_t b1, uint8_t b2);
 using ProgPostLoadFn      = void(__fastcall*)(void* prog);
+using ClearTrackListsFn   = void(__fastcall*)(uint32_t station);
+using CurrentTrackFn      = uint32_t*(__fastcall*)(uint32_t* out, uint32_t station);
+using TrackTimeFn         = float(__fastcall*)(uint32_t station);
+using TrackMoveFn         = uint8_t(__fastcall*)(uint32_t station, float seconds);
+using ScriptNativeFn      = void(__fastcall*)(ScriptCall* call);
 
 DictLookupFn        g_orig_dict = nullptr;
 TextImplFn          g_orig_song = nullptr;
 TextImplFn          g_orig_artist = nullptr;
 StationOfFn         g_station_of = nullptr;
-TrackListUnlockedFn g_orig_track_unlocked = nullptr;
+TrackListLockedFn   g_orig_track_locked = nullptr;
 AddTrackListFn      g_orig_add_track_list = nullptr;
 ProgPostLoadFn      g_orig_prog_post_load = nullptr;
+ClearTrackListsFn   g_orig_clear_track_lists = nullptr;
+CurrentTrackFn      g_orig_current_track = nullptr;
+TrackTimeFn         g_orig_track_duration = nullptr;
+TrackTimeFn         g_orig_track_position = nullptr;
+TrackMoveFn         g_orig_skip_seconds = nullptr;
+TrackMoveFn         g_orig_seek_to = nullptr;
+ScriptNativeFn      g_orig_entity_radio_on = nullptr;
 
 std::atomic<void*> g_text_template{nullptr};
 uint8_t* g_text_mem = nullptr;
@@ -167,20 +221,18 @@ bool g_early_hooks_installed = false;
 bool g_hooks_installed = false;
 std::atomic<bool> g_script_patched{false};
 std::atomic<int>  g_prog_loads_seen{0};
-std::atomic<int>  g_unlock_hits_ours{0};
+std::atomic<int>  g_lock_checks_ours{0};
 std::atomic<int>  g_patch_err{0}; // 0=none, 1=site_mismatch, 2=rd_tpl, 3=alloc_fail, 4=vprot_fail
 std::atomic<uintptr_t> g_patch_buf_addr{0};
 
 // ---- SEH-safe memory helpers -----------------------------------------------------------------
 bool rd(uintptr_t a, void* out, size_t n) {
     if (a < 0x10000) return false;
-    __try { std::memcpy(out, reinterpret_cast<const void*>(a), n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return safe_copy(out, reinterpret_cast<const void*>(a), n);
 }
 bool wr(uintptr_t a, const void* in, size_t n) {
     if (a < 0x10000) return false;
-    __try { std::memcpy(reinterpret_cast<void*>(a), in, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return safe_copy(reinterpret_cast<void*>(a), in, n);
 }
 uint64_t rq(uintptr_t a) { uint64_t v = 0; rd(a, &v, 8); return v; }
 uint32_t rd32(uintptr_t a) { uint32_t v = 0; rd(a, &v, 4); return v; }
@@ -193,16 +245,19 @@ bool match_anchor(const uint8_t* p) {
     return true;
 }
 
-uint8_t* scan_region(const uint8_t* base, size_t size) {
-    __try {
-        if (size < sizeof(kAnchorBytes)) return nullptr;
-        const size_t last = size - sizeof(kAnchorBytes);
-        for (size_t i = 0; i <= last; ++i) {
-            if (base[i] == kAnchorBytes[0] && match_anchor(base + i))
-                return const_cast<uint8_t*>(base) + i;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+__declspec(noinline) uint8_t* scan_raw(const uint8_t* base, size_t size) {
+    if (size < sizeof(kAnchorBytes)) return nullptr;
+    const size_t last = size - sizeof(kAnchorBytes);
+    for (size_t i = 0; i <= last; ++i) {
+        if (base[i] == kAnchorBytes[0] && match_anchor(base + i)) return const_cast<uint8_t*>(base) + i;
+    }
     return nullptr;
+}
+
+// Only calls are guarded inside __try, so the scan itself is one (see safe_copy.hpp).
+uint8_t* scan_region(const uint8_t* base, size_t size) {
+    __try { return scan_raw(base, size); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
 }
 
 uint32_t station_hash_of(uintptr_t st) {
@@ -402,39 +457,98 @@ int find_episode_by_track_hash(uint32_t track_hash) {
     return -1;
 }
 
-uint8_t __fastcall detour_track_list_unlocked(uint32_t station, uint32_t track_hash) {
-    if (station == kOnDemandStationHash) {
-        const int idx = find_episode_by_track_hash(track_hash);
-        if (idx >= 0) {
-            const int n = g_unlock_hits_ours.fetch_add(1, std::memory_order_relaxed) + 1;
-            if ((n == 1 || n == 41) && g_log) {
-                g_log("podcast: On Demand unlocked our Ep. %d (total_unlocked=%d, hash=%08X)", idx + 1, n, track_hash);
-            }
-            return 1;
+uint8_t __fastcall detour_track_list_locked(uint32_t station, uint32_t track_hash) {
+    if (station == kOnDemandStationHash && find_episode_by_track_hash(track_hash) >= 0) {
+        if (g_lock_checks_ours.fetch_add(1, std::memory_order_relaxed) == 0 && g_log) {
+            g_log("podcast: On Demand is reading our episodes");
         }
-        const uint8_t orig = g_orig_track_unlocked(station, track_hash);
-        static std::atomic<int> base_logs{0};
-        if (base_logs.fetch_add(1, std::memory_order_relaxed) < 5 && g_log) {
-            g_log("podcast: On Demand base unlock check track=%08X -> %u", track_hash, orig);
-        }
-        return orig;
+        return 0; // not locked
     }
-    return g_orig_track_unlocked(station, track_hash);
+    return g_orig_track_locked(station, track_hash);
 }
 
-void __fastcall detour_add_track_list(uint32_t station, uint32_t track_hash, uint8_t b1, uint8_t b2) {
+void __fastcall detour_entity_radio_on(ScriptCall* call) {
+    if (call && call->count >= 0 && call->args) {
+        const EntityHandle e{call->args[0], call->args[1]};
+        if (e.valid()) {
+            std::lock_guard<std::mutex> lk(g_radio_mx);
+            size_t i = 0;
+            while (i + 1 < std::size(g_radios) && !(g_radios[i].lo == e.lo && g_radios[i].hi == e.hi)) ++i;
+            for (; i > 0; --i) g_radios[i] = g_radios[i - 1];
+            g_radios[0] = e;
+        }
+    }
+    g_orig_entity_radio_on(call);
+}
+
+// Our episode is what the On Demand station plays right now.
+bool ours_on(uint32_t station) {
+    return station == kOnDemandStationHash && g_active_ondemand_ep.load(std::memory_order_acquire) >= 0;
+}
+
+// Picking an episode clears the station's queue, then adds the picked episode and every later one,
+// with the last argument set on the picked one only.
+void __fastcall detour_clear_track_lists(uint32_t station) {
+    if (station == kOnDemandStationHash) {
+        g_active_ondemand_ep.store(-1, std::memory_order_release);
+        g_pick_open.store(true, std::memory_order_release);
+    }
+    g_orig_clear_track_lists(station);
+}
+
+void __fastcall detour_add_track_list(uint32_t station, uint32_t track_hash, uint8_t b1, uint8_t picked) {
     if (station == kOnDemandStationHash) {
         const int idx = find_episode_by_track_hash(track_hash);
         if (idx >= 0) {
-            g_active_ondemand_ep.store(idx, std::memory_order_release);
-            g_pending_select_ep.store(idx, std::memory_order_release);
-            if (g_log) g_log("podcast: On Demand selected episode %d (hash=%08X)", idx + 1, track_hash);
-            return; // Keep base On Demand station silent while PodcastPlayer streams this episode
+            const bool first = g_pick_open.exchange(false, std::memory_order_acq_rel);
+            if (picked || first) {
+                g_play_pos.store(0.0f, std::memory_order_release);
+                g_play_dur.store(0.0f, std::memory_order_release);
+                g_active_ondemand_ep.store(idx, std::memory_order_release);
+                g_pending_select_ep.store(idx, std::memory_order_release);
+                if (g_log) g_log("podcast: On Demand selected episode %d (hash=%08X)", idx + 1, track_hash);
+            }
+            return; // the station stays silent; PodcastPlayer plays the episode and goes on to the next
         }
-        // User selected a built-in On Demand podcast (e.g. Drunk Kings / The Safe Trap)
+        // A built-in podcast
+        g_pick_open.store(false, std::memory_order_release);
         g_active_ondemand_ep.store(-1, std::memory_order_release);
     }
-    g_orig_add_track_list(station, track_hash, b1, b2);
+    g_orig_add_track_list(station, track_hash, b1, picked);
+}
+
+uint32_t* __fastcall detour_current_track(uint32_t* out, uint32_t station) {
+    uint32_t* res = g_orig_current_track(out, station);
+    const int ep = g_active_ondemand_ep.load(std::memory_order_acquire);
+    if (out && station == kOnDemandStationHash && ep >= 0 &&
+        static_cast<size_t>(ep) < g_ep_count.load(std::memory_order_acquire)) {
+        *out = g_ep_hashes[ep].track_hash;
+    }
+    return res;
+}
+
+float __fastcall detour_track_duration(uint32_t station) {
+    return ours_on(station) ? g_play_dur.load(std::memory_order_acquire) : g_orig_track_duration(station);
+}
+
+float __fastcall detour_track_position(uint32_t station) {
+    return ours_on(station) ? g_play_pos.load(std::memory_order_acquire) : g_orig_track_position(station);
+}
+
+uint8_t __fastcall detour_skip_seconds(uint32_t station, float seconds) {
+    if (!ours_on(station)) return g_orig_skip_seconds(station, seconds);
+    std::lock_guard<std::mutex> lk(g_seek_mx);
+    g_seek.seconds = g_seek.pending ? g_seek.seconds + seconds : seconds;
+    if (!g_seek.pending) g_seek.absolute = false;
+    g_seek.pending = true;
+    return 1;
+}
+
+uint8_t __fastcall detour_seek_to(uint32_t station, float seconds) {
+    if (!ours_on(station)) return g_orig_seek_to(station, seconds);
+    std::lock_guard<std::mutex> lk(g_seek_mx);
+    g_seek = SeekRequest{true, true, seconds};
+    return 1;
 }
 
 uint32_t entity_station_hash(const uint64_t* entity) {
@@ -485,6 +599,14 @@ void patch_ondemand_script(void* prog) {
         return;
     }
 
+    // The script loads before our first tick, so take the player's synced list here rather than the built-in one.
+    if (g_episode_provider) {
+        std::string channel;
+        std::vector<Episode> synced;
+        g_episode_provider(synced, channel);
+        game_hooks_set_channel_name(channel);
+        game_hooks_set_episodes(synced);
+    }
     ensure_episodes_seeded();
     std::vector<Episode> eps;
     {
@@ -601,6 +723,21 @@ bool ensure_text_mem() {
     return g_text_mem != nullptr;
 }
 
+// Hooks a function once, if its first bytes are the ones this build has. True when it is hooked.
+template <typename Fn, size_t N>
+bool hook(uint8_t* base, uintptr_t rva, const uint8_t (&prologue)[N], Fn detour, Fn& orig, LogFn log) {
+    if (orig) return true;
+    uint8_t head[N] = {};
+    void* t = base + rva;
+    if (rd(reinterpret_cast<uintptr_t>(t), head, N) && std::memcmp(head, prologue, N) == 0 &&
+        MH_CreateHook(t, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&orig)) == MH_OK &&
+        MH_EnableHook(t) == MH_OK) {
+        return true;
+    }
+    if (log) log("podcast: no hook at %llX (starts with %02X %02X %02X)", static_cast<unsigned long long>(rva), head[0], head[1], head[2]);
+    return false;
+}
+
 void install_core_hooks(uint8_t* base, LogFn log) {
     if (!base) return;
     const MH_STATUS mh = MH_Initialize();
@@ -635,29 +772,18 @@ void install_core_hooks(uint8_t* base, LogFn log) {
         }
     }
 
-    // 3. AUDIO::_IS_RADIO_STATION_TRACK_LIST_UNLOCKED hook (unlocks all our On Demand episodes)
-    if (!g_orig_track_unlocked &&
-        rd(reinterpret_cast<uintptr_t>(base + kTrackListUnlockedRva), head, sizeof(kTrackListUnlockedPrologue)) &&
-        std::memcmp(head, kTrackListUnlockedPrologue, sizeof(kTrackListUnlockedPrologue)) == 0) {
-        void* t = base + kTrackListUnlockedRva;
-        if (MH_CreateHook(t, reinterpret_cast<void*>(&detour_track_list_unlocked),
-                          reinterpret_cast<void**>(&g_orig_track_unlocked)) == MH_OK &&
-            MH_EnableHook(t) == MH_OK) {
-            if (log) log("podcast: On Demand track-unlock hook installed");
-        }
-    }
-
-    // 4. AUDIO::_ADD_RADIO_STATION_TRACK_LIST hook (triggers PodcastPlayer when user picks an episode)
-    if (!g_orig_add_track_list &&
-        rd(reinterpret_cast<uintptr_t>(base + kAddTrackListRva), head, sizeof(kAddTrackListPrologue)) &&
-        std::memcmp(head, kAddTrackListPrologue, sizeof(kAddTrackListPrologue)) == 0) {
-        void* t = base + kAddTrackListRva;
-        if (MH_CreateHook(t, reinterpret_cast<void*>(&detour_add_track_list),
-                          reinterpret_cast<void**>(&g_orig_add_track_list)) == MH_OK &&
-            MH_EnableHook(t) == MH_OK) {
-            if (log) log("podcast: On Demand episode-select hook installed");
-        }
-    }
+    // 3. What the On Demand script asks about its station and episodes
+    const bool od_ok =
+        hook(base, kTrackListLockedRva, kTrackListLockedPrologue, &detour_track_list_locked, g_orig_track_locked, log) &
+        hook(base, kClearTrackListsRva, kClearTrackListsPrologue, &detour_clear_track_lists, g_orig_clear_track_lists, log) &
+        hook(base, kAddTrackListRva, kAddTrackListPrologue, &detour_add_track_list, g_orig_add_track_list, log) &
+        hook(base, kCurrentTrackRva, kCurrentTrackPrologue, &detour_current_track, g_orig_current_track, log) &
+        hook(base, kTrackDurationRva, kTrackDurationPrologue, &detour_track_duration, g_orig_track_duration, log) &
+        hook(base, kTrackPositionRva, kTrackPositionPrologue, &detour_track_position, g_orig_track_position, log) &
+        hook(base, kSkipSecondsRva, kSkipSecondsPrologue, &detour_skip_seconds, g_orig_skip_seconds, log) &
+        hook(base, kSeekToRva, kSeekToPrologue, &detour_seek_to, g_orig_seek_to, log) &
+        hook(base, kEntityRadioOnRva, kEntityRadioOnPrologue, &detour_entity_radio_on, g_orig_entity_radio_on, log);
+    if (log) log("podcast: On Demand station hooks %s", od_ok ? "installed" : "INCOMPLETE");
 
     // 5. Station-of-entity + Song/Artist hooks (for Now Playing HUD display on On Demand station)
     if (!g_station_of &&
@@ -742,10 +868,10 @@ bool game_hooks_install(LogFn log) {
     install_core_hooks(base, log);
     g_hooks_installed = true;
     if (log) {
-        log("podcast: On Demand hooks status (prog=%d dict=%d unlock=%d add=%d song=%d | loads=%d patched=%d err=%d buf=%llX text=%d unlocks=%d)",
+        log("podcast: On Demand hooks status (prog=%d dict=%d lock=%d add=%d song=%d | loads=%d patched=%d err=%d buf=%llX text=%d episodes=%zu checks=%d)",
             g_orig_prog_post_load ? 1 : 0,
             g_orig_dict ? 1 : 0,
-            g_orig_track_unlocked ? 1 : 0,
+            g_orig_track_locked ? 1 : 0,
             g_orig_add_track_list ? 1 : 0,
             g_orig_song ? 1 : 0,
             g_prog_loads_seen.load(std::memory_order_relaxed),
@@ -753,7 +879,8 @@ bool game_hooks_install(LogFn log) {
             g_patch_err.load(std::memory_order_acquire),
             static_cast<unsigned long long>(g_patch_buf_addr.load(std::memory_order_acquire)),
             g_text_ready.load(std::memory_order_acquire) ? 1 : 0,
-            g_unlock_hits_ours.load(std::memory_order_relaxed));
+            g_ep_count.load(std::memory_order_relaxed),
+            g_lock_checks_ours.load(std::memory_order_relaxed));
     }
     return true;
 }
@@ -763,7 +890,14 @@ void game_hooks_shutdown() {
     if (g_base) {
         if (g_orig_prog_post_load) MH_DisableHook(g_base + kProgPostLoadRva);
         if (g_orig_dict)           MH_DisableHook(g_base + kDictLookupRva);
-        if (g_orig_track_unlocked) MH_DisableHook(g_base + kTrackListUnlockedRva);
+        if (g_orig_track_locked)   MH_DisableHook(g_base + kTrackListLockedRva);
+        if (g_orig_clear_track_lists) MH_DisableHook(g_base + kClearTrackListsRva);
+        if (g_orig_current_track)  MH_DisableHook(g_base + kCurrentTrackRva);
+        if (g_orig_track_duration) MH_DisableHook(g_base + kTrackDurationRva);
+        if (g_orig_track_position) MH_DisableHook(g_base + kTrackPositionRva);
+        if (g_orig_skip_seconds)   MH_DisableHook(g_base + kSkipSecondsRva);
+        if (g_orig_seek_to)        MH_DisableHook(g_base + kSeekToRva);
+        if (g_orig_entity_radio_on) MH_DisableHook(g_base + kEntityRadioOnRva);
         if (g_orig_add_track_list) MH_DisableHook(g_base + kAddTrackListRva);
         if (g_orig_song)           MH_DisableHook(g_base + kSongTextRva);
         if (g_orig_artist)         MH_DisableHook(g_base + kArtistTextRva);
@@ -848,14 +982,54 @@ bool game_hooks_consume_selected_episode(size_t& out_zero_based_idx) {
     return true;
 }
 
-bool game_hooks_is_station_selected() {
-    if (g_active_ondemand_ep.load(std::memory_order_acquire) < 0) return false;
-    if (native_get_player_radio_station_hash() == kOnDemandStationHash) return true;
-    if (!g_base) return false;
-    const uintptr_t radio_obj = static_cast<uintptr_t>(rq(reinterpret_cast<uintptr_t>(g_base) + kRadioPtrRva));
-    if (!radio_obj) return false;
-    const uintptr_t cur = static_cast<uintptr_t>(rq(radio_obj + O_CUR));
-    return cur && station_hash_of(cur) == kOnDemandStationHash;
+std::vector<EntityHandle> game_hooks_radios() {
+    std::lock_guard<std::mutex> lk(g_radio_mx);
+    std::vector<EntityHandle> out;
+    for (const EntityHandle& e : g_radios) {
+        if (e.valid()) out.push_back(e);
+    }
+    return out;
+}
+
+bool game_hooks_episode_active() {
+    return g_active_ondemand_ep.load(std::memory_order_acquire) >= 0;
+}
+
+void game_hooks_set_playback(int zero_based_idx, double position_sec, int duration_sec) {
+    if (!game_hooks_episode_active()) return;
+    // A pick the player has not taken yet wins over what it was playing before.
+    if (g_pending_select_ep.load(std::memory_order_acquire) >= 0) return;
+    if (zero_based_idx >= 0) g_active_ondemand_ep.store(zero_based_idx, std::memory_order_release);
+    g_play_pos.store(static_cast<float>(position_sec), std::memory_order_release);
+    g_play_dur.store(static_cast<float>(duration_sec), std::memory_order_release);
+}
+
+bool game_hooks_consume_seek(SeekRequest& out) {
+    std::lock_guard<std::mutex> lk(g_seek_mx);
+    if (!g_seek.pending) return false;
+    out = g_seek;
+    g_seek = {};
+    return true;
+}
+
+OnDemandTestApi game_hooks_test_api() {
+    g_orig_track_locked = +[](uint32_t, uint32_t) -> uint8_t { return 1; };
+    g_orig_clear_track_lists = +[](uint32_t) {};
+    g_orig_add_track_list = +[](uint32_t, uint32_t, uint8_t, uint8_t) {};
+    g_orig_current_track = +[](uint32_t* out, uint32_t) { *out = 0x11111111u; return out; };
+    g_orig_track_duration = +[](uint32_t) { return 11.0f; };
+    g_orig_track_position = +[](uint32_t) { return 1.0f; };
+    g_orig_skip_seconds = +[](uint32_t, float) -> uint8_t { return 0; };
+    g_orig_seek_to = +[](uint32_t, float) -> uint8_t { return 0; };
+    g_orig_prog_post_load = +[](void*) {};
+    ensure_episodes_seeded();
+    return {&detour_track_list_locked, &detour_clear_track_lists, &detour_add_track_list, &detour_current_track,
+            &detour_track_duration, &detour_track_position, &detour_skip_seconds, &detour_seek_to,
+            &detour_prog_post_load};
+}
+
+void game_hooks_set_episode_provider(EpisodeProvider provider) {
+    g_episode_provider = provider;
 }
 
 } // namespace ubpod

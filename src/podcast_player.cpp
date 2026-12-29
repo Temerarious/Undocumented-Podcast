@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <sstream>
 
@@ -26,14 +27,6 @@ std::wstring widen(const std::string& s) {
     std::wstring w(n, L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
     return w;
-}
-
-std::string narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
 }
 
 bool file_exists(const std::wstring& p) {
@@ -86,7 +79,7 @@ bool download_file(const wchar_t* url, const std::wstring& dest) {
     uc.dwUrlPathLength = 2048;
     if (!WinHttpCrackUrl(url, 0, 0, &uc)) return false;
 
-    HINTERNET ses = WinHttpOpen(L"UndocumentedBehaviorPodcast/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    HINTERNET ses = WinHttpOpen(L"UndocumentedBehaviorPodcast", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) return false;
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
@@ -104,6 +97,14 @@ bool download_file(const wchar_t* url, const std::wstring& dest) {
             DWORD status = 0, sz = sizeof(status);
             WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+            // How much is coming, so that a connection that drops half way is not taken for the whole file
+            unsigned long long want = 0, have = 0;
+            wchar_t len[32] = {};
+            DWORD len_sz = sizeof(len);
+            if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX,
+                                    len, &len_sz, WINHTTP_NO_HEADER_INDEX)) {
+                want = _wcstoui64(len, nullptr, 10);
+            }
             if (status >= 200 && status < 300) {
                 const std::wstring tmp = dest + L".part";
                 HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -111,7 +112,12 @@ bool download_file(const wchar_t* url, const std::wstring& dest) {
                     char buf[65536];
                     DWORD avail = 0;
                     ok = true;
-                    while (WinHttpQueryDataAvailable(req, &avail) && avail > 0) {
+                    for (;;) {
+                        if (!WinHttpQueryDataAvailable(req, &avail)) {
+                            ok = false;
+                            break;
+                        }
+                        if (avail == 0) break;
                         DWORD got = 0;
                         if (!WinHttpReadData(req, buf, std::min<DWORD>(avail, sizeof(buf)), &got) || got == 0) {
                             ok = false;
@@ -122,7 +128,9 @@ bool download_file(const wchar_t* url, const std::wstring& dest) {
                             ok = false;
                             break;
                         }
+                        have += got;
                     }
+                    if (have == 0 || (want != 0 && have != want)) ok = false;
                     CloseHandle(f);
                     if (ok) {
                         ok = MoveFileExW(tmp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
@@ -139,22 +147,35 @@ bool download_file(const wchar_t* url, const std::wstring& dest) {
     return ok;
 }
 
-bool extract_zip_member(const std::wstring& zip_path, const std::wstring& dest_dir, const std::wstring& file_name) {
-    // Use built-in Windows tar.exe or PowerShell Expand-Archive to extract quietly
+// Text inside a single-quoted PowerShell string
+std::wstring ps_text(const std::wstring& s) {
+    std::wstring out;
+    for (const wchar_t c : s) {
+        out += c;
+        if (c == L'\'') out += c;
+    }
+    return out;
+}
+
+bool extract_zip_member(const std::wstring& zip_file, const std::wstring& dest, const std::wstring& file_name) {
+    // Windows' own zip reader, through PowerShell. The file gets its real name only once it is whole.
+    const std::wstring out = ps_text(dest + L"\\" + file_name);
     HANDLE nul = open_nul();
     std::wstring cmd = L"powershell.exe -NoProfile -WindowStyle Hidden -Command \""
-                       L"Expand-Archive -LiteralPath '" + zip_path + L"' -DestinationPath '" + dest_dir +
-                       L"\\_extract' -Force; "
-                       L"$f = Get-ChildItem -Path '" + dest_dir + L"\\_extract' -Recurse -Filter '" + file_name +
-                       L"' | Select-Object -First 1; "
-                       L"if ($f) { Copy-Item -Force $f.FullName '" + dest_dir + L"\\" + file_name + L"' }; "
-                       L"Remove-Item -Recurse -Force '" + dest_dir + L"\\_extract'\"";
+                       L"$ErrorActionPreference = 'Stop'; "
+                       L"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+                       L"$z = [IO.Compression.ZipFile]::OpenRead('" + ps_text(zip_file) + L"'); "
+                       L"try { $e = $z.Entries | Where-Object { $_.Name -eq '" + ps_text(file_name) + L"' } | Select-Object -First 1; "
+                       L"[IO.Compression.ZipFileExtensions]::ExtractToFile($e, '" + out + L".part', $true) } "
+                       L"finally { $z.Dispose() }; "
+                       L"[IO.File]::Delete('" + out + L"'); "
+                       L"[IO.File]::Move('" + out + L".part', '" + out + L"')\"";
     HANDLE p = spawn_hidden(cmd, nul, nul, nul, nullptr);
     if (nul) CloseHandle(nul);
     if (!p) return false;
     WaitForSingleObject(p, 180000);
     CloseHandle(p);
-    return file_exists(dest_dir + L"\\" + file_name);
+    return file_exists(dest + L"\\" + file_name);
 }
 
 // Reads a single pipe stream until EOF into a string.
@@ -212,7 +233,7 @@ void PodcastPlayer::start(LogFn log, const PlayerConfig& cfg) {
     }
     // The titles from the last sync, for when YouTube cannot be reached.
     {
-        std::ifstream in(narrow(playlist_file_), std::ios::binary);
+        std::ifstream in(playlist_file_, std::ios::binary);
         std::stringstream saved;
         if (in && saved << in.rdbuf()) use_playlist(saved.str());
     }
@@ -250,6 +271,7 @@ void PodcastPlayer::next_episode() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (episodes_.empty()) return;
+        gen_.fetch_add(1, std::memory_order_acq_rel);
         current_idx_ = (current_idx_ + 1) % episodes_.size();
         current_pos_sec_ = 0.0;
     }
@@ -261,6 +283,7 @@ void PodcastPlayer::prev_episode() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (episodes_.empty()) return;
+        gen_.fetch_add(1, std::memory_order_acq_rel);
         if (current_pos_sec_ > 10.0) {
             current_pos_sec_ = 0.0;
         } else {
@@ -276,7 +299,14 @@ void PodcastPlayer::select_episode(size_t zero_based_idx) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (episodes_.empty()) return;
-        current_idx_ = std::min(zero_based_idx, episodes_.size() - 1);
+        const size_t idx = std::min(zero_based_idx, episodes_.size() - 1);
+        if (idx == current_idx_) {
+            // Picked again: it goes on where it is. Starting over would also restart its loading.
+            paused_.store(false, std::memory_order_release);
+            return;
+        }
+        gen_.fetch_add(1, std::memory_order_acq_rel); // the old one stops counting from here on
+        current_idx_ = idx;
         current_pos_sec_ = 0.0;
     }
     paused_.store(false, std::memory_order_release);
@@ -293,6 +323,7 @@ void PodcastPlayer::seek_relative(double delta_sec) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (episodes_.empty()) return;
+        gen_.fetch_add(1, std::memory_order_acq_rel);
         double next_pos = current_pos_sec_ + delta_sec;
         if (next_pos < 0.0) next_pos = 0.0;
         const int dur = episodes_[current_idx_].duration_sec;
@@ -302,6 +333,18 @@ void PodcastPlayer::seek_relative(double delta_sec) {
         } else {
             current_pos_sec_ = next_pos;
         }
+    }
+    save_state();
+    gen_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void PodcastPlayer::seek_to(double position_sec) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (episodes_.empty()) return;
+        gen_.fetch_add(1, std::memory_order_acq_rel);
+        const int dur = episodes_[current_idx_].duration_sec;
+        current_pos_sec_ = std::max(0.0, dur > 0 ? std::min(position_sec, dur - 2.0) : position_sec);
     }
     save_state();
     gen_.fetch_add(1, std::memory_order_acq_rel);
@@ -332,7 +375,7 @@ NowPlaying PodcastPlayer::now_playing() const {
 }
 
 void PodcastPlayer::load_state() {
-    std::ifstream in(narrow(state_file_));
+    std::ifstream in(state_file_);
     if (!in) return;
     std::string line;
     int saved_idx = 0;
@@ -362,7 +405,7 @@ void PodcastPlayer::save_state() {
             pos = current_pos_sec_;
         }
     }
-    std::ofstream out(narrow(state_file_), std::ios::trunc);
+    std::ofstream out(state_file_, std::ios::trunc);
     if (!out) return;
     out << "episode_index=" << idx << "\n";
     out << "position_sec=" << static_cast<int>(pos) << "\n";
@@ -373,7 +416,7 @@ bool PodcastPlayer::ensure_tools() {
     const std::wstring ffmpeg = tools_dir_ + L"\\ffmpeg.exe";
     const std::wstring deno   = tools_dir_ + L"\\deno.exe";
 
-    if (file_exists(ytdlp) && file_exists(ffmpeg)) {
+    if (file_exists(ytdlp) && file_exists(ffmpeg) && (file_exists(deno) || !cfg_.auto_download_tools)) {
         tools_ready_.store(true, std::memory_order_release);
         return true;
     }
@@ -422,7 +465,7 @@ void PodcastPlayer::refresh_playlist_from_youtube() {
 
     if (!use_playlist(out)) return;
     if (log_) log_("podcast: synced %zu episodes in release order from YouTube playlist %s", episodes_snapshot().size(), kPlaylistId);
-    std::ofstream(narrow(playlist_file_), std::ios::trunc | std::ios::binary) << out;
+    std::ofstream(playlist_file_, std::ios::trunc | std::ios::binary) << out;
 }
 
 // Takes the episodes and names from yt-dlp's list, keeping the current episode.
@@ -453,7 +496,104 @@ std::string PodcastPlayer::channel_name() const {
 void PodcastPlayer::setup_thread() {
     if (ensure_tools() && !quit_.load(std::memory_order_acquire)) {
         refresh_playlist_from_youtube();
+        load_addresses();
+        // The current episode first, then the rest in order: a pick then starts at once.
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (size_t i = 0; i < episodes_.size(); ++i) {
+                ids.push_back(episodes_[(current_idx_ + i) % episodes_.size()].id);
+            }
+        }
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const std::string& id) { return !address_of(id).empty(); }), ids.end());
+        const size_t want = ids.size();
+        const size_t got = find_addresses(ids, [this] { return quit_.load(std::memory_order_acquire); });
+        if (log_ && want) log_("podcast: %zu of %zu episodes are ready to start at once", got, want);
     }
+}
+
+// Where an episode's audio is, or "" when that is not known or about to run out (they last some hours).
+std::string PodcastPlayer::address_of(const std::string& video_id) const {
+    std::lock_guard<std::mutex> lk(addr_mu_);
+    const auto it = addresses_.find(video_id);
+    if (it == addresses_.end()) return {};
+    const size_t p = it->second.find("expire=");
+    const long long until = p == std::string::npos ? 0 : std::atoll(it->second.c_str() + p + 7);
+    return until > static_cast<long long>(std::time(nullptr)) + 1800 ? it->second : std::string{};
+}
+
+void PodcastPlayer::forget_address(const std::string& video_id) {
+    std::lock_guard<std::mutex> lk(addr_mu_);
+    addresses_.erase(video_id);
+}
+
+void PodcastPlayer::load_addresses() {
+    std::ifstream in(cache_dir_ + L"\\addresses.tsv", std::ios::binary);
+    std::string line;
+    std::lock_guard<std::mutex> lk(addr_mu_);
+    while (std::getline(in, line)) {
+        const size_t tab = line.find('\t');
+        if (tab != std::string::npos) addresses_[line.substr(0, tab)] = line.substr(tab + 1);
+    }
+}
+
+// Asks yt-dlp where these episodes' audio is, keeping each answer as it comes. Returns how many came.
+size_t PodcastPlayer::find_addresses(const std::vector<std::string>& ids, const std::function<bool()>& cancelled) {
+    if (ids.empty()) return 0;
+    std::wstring cmd = quote(tools_dir_ + L"\\yt-dlp.exe") +
+                       L" --no-warnings --ignore-errors -f \"bestaudio[ext=m4a]/bestaudio/best\" --print \"%(id)s\t%(url)s\"";
+    for (const std::string& id : ids) cmd += L" " + quote(widen(episode_watch_url(id)));
+
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
+    }
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE r = nullptr, w = nullptr;
+    if (!CreatePipe(&r, &w, &sa, 0)) {
+        if (job) CloseHandle(job);
+        return 0;
+    }
+    SetHandleInformation(r, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = open_nul();
+    HANDLE proc = spawn_hidden(cmd, nul, w, nul, job);
+    CloseHandle(w);
+    if (nul) CloseHandle(nul);
+
+    size_t found = 0;
+    std::string text;
+    while (proc && !cancelled()) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe(r, nullptr, 0, nullptr, &avail, nullptr)) break; // it is done
+        if (!avail) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
+        }
+        char buf[4096];
+        DWORD got = 0;
+        if (!ReadFile(r, buf, std::min<DWORD>(avail, sizeof(buf)), &got, nullptr) || !got) break;
+        text.append(buf, got);
+        for (size_t nl; (nl = text.find('\n')) != std::string::npos; text.erase(0, nl + 1)) {
+            std::string line = text.substr(0, nl);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos || line.compare(tab + 1, 8, "https://") != 0) continue;
+            std::lock_guard<std::mutex> lk(addr_mu_);
+            addresses_[line.substr(0, tab)] = line.substr(tab + 1);
+            ++found;
+        }
+    }
+    CloseHandle(r);
+    if (proc) CloseHandle(proc);
+    if (job) CloseHandle(job); // ends yt-dlp when this was cancelled
+    if (found) {
+        std::lock_guard<std::mutex> lk(addr_mu_);
+        std::ofstream out(cache_dir_ + L"\\addresses.tsv", std::ios::trunc | std::ios::binary);
+        for (const auto& [id, url] : addresses_) out << id << '\t' << url << '\n';
+    }
+    return found;
 }
 
 std::wstring PodcastPlayer::cached_audio_path(const std::string& video_id) const {
@@ -464,9 +604,22 @@ bool PodcastPlayer::stream_episode(const Episode& ep, double start_sec, uint64_t
     const std::wstring ytdlp  = tools_dir_ + L"\\yt-dlp.exe";
     const std::wstring ffmpeg = tools_dir_ + L"\\ffmpeg.exe";
     if (!file_exists(ffmpeg)) return false;
+    const ULONGLONG asked_at = GetTickCount64();
 
     const std::wstring cached = cached_audio_path(ep.id);
     const bool use_cache = file_exists(cached);
+
+    std::string address;
+    if (!use_cache) {
+        address = address_of(ep.id);
+        if (address.empty()) {
+            find_addresses({ep.id}, [&] {
+                return quit_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != expected_gen;
+            });
+            if (quit_.load(std::memory_order_acquire) || gen_.load(std::memory_order_acquire) != expected_gen) return false;
+            address = address_of(ep.id);
+        }
+    }
 
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (job) {
@@ -493,6 +646,11 @@ bool PodcastPlayer::stream_episode(const Episode& ep, double start_sec, uint64_t
     if (use_cache) {
         const std::wstring cmd = quote(ffmpeg) + L" -nostdin -loglevel error -ss " + ss_buf +
                                  L" -i " + quote(cached) +
+                                 L" -f s16le -acodec pcm_s16le -ac 2 -ar 48000 pipe:1";
+        ffmpeg_proc = spawn_hidden(cmd, nul, pcm_w, nul, job);
+    } else if (!address.empty()) {
+        const std::wstring cmd = quote(ffmpeg) + L" -nostdin -loglevel error -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -ss " +
+                                 ss_buf + L" -i " + quote(widen(address)) +
                                  L" -f s16le -acodec pcm_s16le -ac 2 -ar 48000 pipe:1";
         ffmpeg_proc = spawn_hidden(cmd, nul, pcm_w, nul, job);
     } else if (file_exists(ytdlp)) {
@@ -548,6 +706,7 @@ bool PodcastPlayer::stream_episode(const Episode& ep, double start_sec, uint64_t
 
     int cur_buf = 0;
     bool finished_naturally = false;
+    bool heard = false;
     double played_sec = start_sec;
 
     while (!quit_.load(std::memory_order_acquire) &&
@@ -580,9 +739,16 @@ bool PodcastPlayer::stream_episode(const Episode& ep, double start_sec, uint64_t
             total_got += got;
         }
         if (total_got == 0) {
-            finished_naturally = true;
+            finished_naturally = heard;
+            if (!heard) {
+                forget_address(ep.id);
+                if (log_) log_("podcast: Ep. %d gave no audio, trying again", ep.index);
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
             break;
         }
+        if (!heard && log_) log_("podcast: Ep. %d is heard after %.1f s", ep.index, (GetTickCount64() - asked_at) / 1000.0);
+        heard = true;
 
         // Apply software volume scaling
         const float gain = static_cast<float>(volume_.load(std::memory_order_relaxed)) / 100.0f;
@@ -599,7 +765,7 @@ bool PodcastPlayer::stream_episode(const Episode& ep, double start_sec, uint64_t
         played_sec += static_cast<double>(total_got) / static_cast<double>(kSampleRate * kBytesPerFrame);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            current_pos_sec_ = played_sec;
+            if (gen_.load(std::memory_order_acquire) == expected_gen) current_pos_sec_ = played_sec;
         }
     }
 
@@ -625,6 +791,7 @@ void PodcastPlayer::playback_thread() {
 
         Episode ep{};
         double start_sec = 0.0;
+        uint64_t g = 0;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (episodes_.empty()) {
@@ -634,9 +801,9 @@ void PodcastPlayer::playback_thread() {
             if (current_idx_ >= episodes_.size()) current_idx_ = 0;
             ep = episodes_[current_idx_];
             start_sec = current_pos_sec_;
+            g = gen_.load(std::memory_order_acquire);
         }
 
-        const uint64_t g = gen_.load(std::memory_order_acquire);
         if (log_) log_("podcast: playing Ep. %d - %s (from %.0fs)", ep.index, ep.title.c_str(), start_sec);
         const bool finished = stream_episode(ep, start_sec, g);
         if (finished && !quit_.load(std::memory_order_acquire) && gen_.load(std::memory_order_acquire) == g) {

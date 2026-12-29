@@ -1,4 +1,6 @@
+#include "../src/safe_copy.hpp"
 #include "channel_art.hpp"
+#include "game_hooks.hpp"
 #include "playlist.hpp"
 
 #include <windows.h>
@@ -55,6 +57,34 @@ int main(int argc, char** argv) {
     CHECK(ubpod::episode_display_title(synced[0]) == "Ep. 1: A \"quoted\" title...", "Titles are shown exactly");
     CHECK(synced[1].index == 2 && synced[1].id == "ccccccccccc" && synced[1].duration_sec == 62, "Episodes stay in order");
 
+    // 3c. The game asks "is it locked?": ours never is, and the game's own answer stands for the rest
+    using namespace ubpod;
+    const auto od = game_hooks_test_api();
+    const uint32_t st = kOnDemandStationHash;
+    for (const auto& ep : eps) CHECK(od.locked(st, episode_track_hash(ep.index)) == 0, "Our episodes must not be locked");
+    CHECK(od.locked(st, 0x6478A208u) == 1, "A built-in episode keeps the game's answer");
+
+    // 3d. Picking episode 5 queues 5..41 with the mark on 5 only: 5 is what plays
+    od.clear(st);
+    for (int i = 5; i <= 41; ++i) od.add(st, episode_track_hash(i), 1, i == 5);
+    size_t pick = 99;
+    CHECK(game_hooks_consume_selected_episode(pick) && pick == 4, "The picked episode plays, not the last one queued");
+    uint32_t track = 0;
+    od.current(&track, st);
+    CHECK(track == episode_track_hash(5), "The menu sees the picked episode as the current one");
+    game_hooks_set_playback(4, 30.0, 600);
+    CHECK(od.duration(st) == 600.0f && od.position(st) == 30.0f, "The menu sees our length and position");
+    SeekRequest mv;
+    CHECK(od.skip(st, 15.0f) == 1 && game_hooks_consume_seek(mv) && !mv.absolute && mv.seconds == 15.0f, "Skipping reaches the player");
+    CHECK(od.seek(st, 90.0f) == 1 && game_hooks_consume_seek(mv) && mv.absolute && mv.seconds == 90.0f, "Seeking reaches the player");
+    game_hooks_set_playback(5, 0.0, 700);
+    od.current(&track, st);
+    CHECK(track == episode_track_hash(6), "The menu follows on to the next episode");
+    od.clear(st);
+    od.add(st, 0x6478A208u, 1, 1);
+    od.current(&track, st);
+    CHECK(track == 0x11111111u && od.duration(st) == 11.0f && !game_hooks_episode_active(), "A built-in podcast is left alone");
+
     // 4. Verify embedded Undocumented Behavior profile picture encodes to 65536-byte Gfx10 S4K BC7 texture
     std::string err;
     const auto bc7 = ubpod::channel_art_encode(L"", err);
@@ -74,6 +104,16 @@ int main(int argc, char** argv) {
         CHECK(GetProcAddress(asi, "vise_plugin_shutdown") != nullptr, "Must export vise_plugin_shutdown");
         CHECK(GetProcAddress(asi, "vise_plugin_start_early") != nullptr, "Must export vise_plugin_start_early");
         FreeLibrary(asi);
+    }
+
+    // Reading memory that is not there must fail, not crash.
+    {
+        void* gone = VirtualAlloc(nullptr, 0x1000, MEM_RESERVE, PAGE_NOACCESS);
+        uint64_t v = 0;
+        const uint64_t good = 42;
+        CHECK(!safe_copy(&v, gone, sizeof(v)), "a bad read must fail");
+        CHECK(!safe_copy(gone, &good, sizeof(good)), "a bad write must fail");
+        CHECK(safe_copy(&v, &good, sizeof(v)) && v == 42, "a good read must work");
     }
 
     std::printf("ALL CHECKS PASSED (episodes=%zu, station_hash=0x%08X, bc7_bytes=%zu)\n",

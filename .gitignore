@@ -9,6 +9,7 @@ dist/
 *.lib
 *.exe
 *.asi
+!package/plugins/undocumented-behavior-podcast.asi
 *.dll
 *.zip
 

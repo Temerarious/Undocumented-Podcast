@@ -16,15 +16,15 @@ You need your own copy of the base title. This repository contains none of its f
 - **Streaming and resume:** plays the audio from YouTube and remembers your episode and position.
 - **Two loaders:** works with VISE (ABI 1.1 or newer) and ViceHook.
 
-**Status: v1.3.0, work in progress.** The podcast's appearance in the On Demand menu is still being finalized.
+**Status: v1.4.3**, for title build 1.0.2.1. The podcast is in the game's own On Demand menu, and an episode starts within a second once its address is known (looked up in the background after the game starts).
 
 ## Installation
 
 You need Windows x64, an internet connection, and the VISE or ViceHook mod loader already working.
 
-1. Get `undocumented-behavior-podcast.asi`: from [Releases](https://github.com/Temerarious/Undocumented-Podcast/releases) if one is listed there, otherwise by [building it](#building-from-source).
-2. Copy it into your loader's plugin folder: `plugins` for VISE, `mods` for ViceHook.
-3. Copy the folder `package/plugins/undocumented-behavior-podcast` from this repository next to it, so you have:
+1. Download this repository: **Code → Download ZIP** at the top of the page, then unpack it.
+2. Open `package/plugins`. It holds the finished plugin and its folder.
+3. Copy both into your loader's plugin folder (`plugins` for VISE, `mods` for ViceHook), so you have:
 
    ```text
    plugins/
@@ -49,8 +49,8 @@ Then open the **On Demand** podcast menu, choose **Undocumented Behavior**'s ser
 | Action | Keyboard | Controller |
 | --- | --- | --- |
 | Play / pause | `Pause` | — |
-| Next episode | `End` | `RT + B` |
-| Restart / previous episode | `Home` | `RT + X` |
+| Next episode | `End` | the game's menu |
+| Restart / previous episode | `Home` | the game's menu |
 | Forward 15 s | `O` | — |
 | Back 15 s | `U` | — |
 | Volume up / down | `=` / `-` | — |
@@ -70,9 +70,11 @@ In `undocumented-behavior-podcast/podcast.ini`:
 
 ## If something is wrong
 
-- **Nothing plays, or only episode numbers show:** check that `tools` holds the three programs and that you are online.
+- **Nothing plays, or only episode numbers show:** check that you are online and that `tools` holds the three programs. A download that failed is tried again at the next start.
 - **The podcast is not in the menu:** check that the `.asi` is in the right folder and that your loader reports it as loaded.
 - `undocumented-behavior-podcast/podcast.log` records what the mod did.
+
+To update, copy the new `.asi` over the old one; your settings and position are kept.
 
 To uninstall, delete the `.asi` and the `undocumented-behavior-podcast` folder.
 
@@ -92,8 +94,8 @@ The plugin is written to `build\out\Release\undocumented-behavior-podcast.asi`.
 
 - **Podcast, episodes, titles and channel art:** [Undocumented Behavior](https://www.youtube.com/@UndocumentedBehavior), used with his permission. All rights to them stay with him; the mod's license does not cover them.
 - **Channel art code:** based on `custom_logo.cpp` from the custom radio station mod by [kunaiss](https://github.com/kunaiss) (GPL-3.0).
-- **[MinHook](https://github.com/TsudaKageyu/minhook):** Tsuda Kageyu ([license](third_party/minhook/LICENSE.txt)).
-- **VISE SDK headers:** letilav0, MIT ([license](third_party/vise/LICENSE)). Only the headers used here are included, with some comments reworded.
+- **[MinHook](https://github.com/TsudaKageyu/minhook):** Tsuda Kageyu ([license](https://github.com/Temerarious/Undocumented-Podcast/blob/main/third_party/minhook/LICENSE.txt)).
+- **VISE SDK headers:** letilav0, MIT ([license](https://github.com/Temerarious/Undocumented-Podcast/blob/main/third_party/vise/LICENSE)). Only the headers used here are included, with some comments reworded.
 - **Downloaded at first start, not included:** [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Deno](https://github.com/denoland/deno), [FFmpeg](https://ffmpeg.org/).
 
 The mod's code is licensed under the [GNU General Public License v3.0](LICENSE). This is a fan project, not affiliated with or endorsed by the makers of the base title.

@@ -3,6 +3,7 @@
 // via DirectStorage, without modifying any base game files.
 // Based on custom_logo.cpp from kunaiss's custom radio station mod (https://github.com/kunaiss, GPL-3.0).
 
+#include "safe_copy.hpp"
 #include "channel_art.hpp"
 #include "game_hooks.hpp"
 
@@ -122,13 +123,11 @@ std::atomic<int>  g_index_served{0};
 
 bool grd(const void* a, void* out, size_t n) {
     if (reinterpret_cast<uintptr_t>(a) < 0x10000) return false;
-    __try { std::memcpy(out, a, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return safe_copy(out, a, n);
 }
 bool gwr(void* a, const void* in, size_t n) {
     if (reinterpret_cast<uintptr_t>(a) < 0x10000) return false;
-    __try { std::memcpy(a, in, n); return true; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return safe_copy(a, in, n);
 }
 uint64_t gq(const void* a) { uint64_t v = 0; grd(a, &v, 8); return v; }
 
@@ -529,7 +528,7 @@ HRESULT seh_get_factory(GetFactoryFn fn, void** out) {
 
 HRESULT seh_create_queue(CreateQueueFn fn, void* factory, const DsQueueDesc* desc, void** out) {
     __try {
-        // VIbe 2.0's VIbe_runtime.dll requires the real IDStorageQueueX GUID; fall back to nullptr for other runners.
+        // Some runners' storage library requires the real IDStorageQueueX GUID; fall back to nullptr for the others.
         HRESULT hr = fn(factory, desc, &kQueueIid, out);
         if (SUCCEEDED(hr) && out && *out) return hr;
         return fn(factory, desc, nullptr, out);
