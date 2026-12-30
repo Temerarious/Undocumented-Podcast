@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="logo.png" alt="Undocumented Podcast logo" width="320">
+</p>
+
 # Undocumented Behavior — In-Game Podcast Mod
 
 Listen to **[Undocumented Behavior](https://www.youtube.com/@UndocumentedBehavior)**'s podcast series inside a newer title: the mod adds it to the **On Demand** podcast menu, with every episode in release order, and streams it from YouTube. No base files are changed.
