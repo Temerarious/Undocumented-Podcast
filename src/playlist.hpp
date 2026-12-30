@@ -12,7 +12,7 @@ namespace ubpod {
 
 // Channel metadata (derived directly from https://youtube.com/playlist?list=PLbS_hEVlntvw)
 inline constexpr const char* kModName        = "undocumented-behavior-podcast";
-inline constexpr const char* kModVersion     = "1.4.3";
+inline constexpr const char* kModVersion     = "1.4.4";
 inline constexpr const char* kArtistName     = "Undocumented Behavior";
 inline constexpr const char* kPlaylistId     = "PLbS_hEVlntvw";
 inline constexpr const char* kPlaylistUrl    = "https://www.youtube.com/playlist?list=PLbS_hEVlntvw";

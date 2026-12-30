@@ -126,6 +126,18 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
 
         copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
+#if defined(_M_X64) || defined(__x86_64__)
+        // Changed for this mod: HDE knows no VEX instructions. This one, vmovaps [rsp+disp8], xmm0-7, begins
+        // some of the hooked functions, and runs the same anywhere.
+        if (((LPBYTE)pOldInst)[0] == 0xC5 && ((LPBYTE)pOldInst)[1] == 0xF8 && ((LPBYTE)pOldInst)[2] == 0x29
+            && (((LPBYTE)pOldInst)[3] & 0xC7) == 0x44 && ((LPBYTE)pOldInst)[4] == 0x24)
+        {
+            memset(&hs, 0, sizeof(hs));
+            hs.len    = 6;
+            hs.opcode = 0x29;
+            copySize  = 6;
+        }
+#endif
         if (hs.flags & F_ERROR)
             return FALSE;
 

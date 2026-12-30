@@ -18,6 +18,48 @@
         }                                                                          \
     } while (0)
 
+// Length, position, skip and seek of the On Demand station, beginning as build 1.0.2.1 has them and then giving a
+// fixed answer: the hooks must go in, and what is under them must still work.
+struct TimeFunction {
+    uintptr_t rva;
+    uint8_t rel[4]; // of its mov rcx, [rip+rel]
+    float answer;
+};
+constexpr TimeFunction kTimeFunctions[] = {
+    {0x4C08F70, {0x75, 0x3E, 0xF5, 0x00}, 11.0f},
+    {0x4C08E80, {0x65, 0x3F, 0xF5, 0x00}, 1.0f},
+    {0x4C029F0, {0xF5, 0xA3, 0xF5, 0x00}, 0.0f},
+    {0x4C02A60, {0x85, 0xA3, 0xF5, 0x00}, 0.0f},
+};
+
+static uint8_t* make_time_functions() {
+    auto* image = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x5C00000, MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!image) return nullptr;
+    for (const TimeFunction& f : kTimeFunctions) {
+        uint8_t code[] = {
+            0x48, 0x83, 0xEC, 0x38,                   // sub rsp, 38h
+            0xC5, 0xF8, 0x29, 0x74, 0x24, 0x20,       // vmovaps [rsp+20h], xmm6
+            0x89, 0xCA,                               // mov edx, ecx
+            0x48, 0x8B, 0x0D, 0, 0, 0, 0,             // mov rcx, [rip+rel]
+            0xC5, 0xF8, 0x57, 0xF6,                   // vxorps xmm6, xmm0, xmm6: what was kept must come back
+            0xB8, 0, 0, 0, 0,                         // mov eax, answer
+            0xC5, 0xF9, 0x6E, 0xC0,                   // vmovd xmm0, eax
+            0xC5, 0xF8, 0x28, 0x74, 0x24, 0x20,       // vmovaps xmm6, [rsp+20h]
+            0x48, 0x83, 0xC4, 0x38, 0xC3,             // add rsp, 38h; ret
+        };
+        std::memcpy(code + 15, f.rel, 4);
+        std::memcpy(code + 24, &f.answer, 4);
+        int32_t rel = 0;
+        std::memcpy(&rel, f.rel, 4);
+        if (!VirtualAlloc(image + f.rva, sizeof(code), MEM_COMMIT, PAGE_EXECUTE_READWRITE) ||
+            !VirtualAlloc(image + f.rva + 19 + rel, 8, MEM_COMMIT, PAGE_READWRITE)) {
+            return nullptr;
+        }
+        std::memcpy(image + f.rva, code, sizeof(code));
+    }
+    return image;
+}
+
 int main(int argc, char** argv) {
     // 1. Verify channel & artist metadata
     CHECK(std::strcmp(ubpod::kArtistName, "Undocumented Behavior") == 0,
@@ -59,6 +101,19 @@ int main(int argc, char** argv) {
 
     // 3c. The game asks "is it locked?": ours never is, and the game's own answer stands for the rest
     using namespace ubpod;
+    using TimeFn = float (*)(uint32_t);
+    using MoveFn = uint8_t (*)(uint32_t, float);
+    uint8_t* image = make_time_functions();
+    CHECK(image != nullptr, "The time functions could be made");
+    const auto length = reinterpret_cast<TimeFn>(image + kTimeFunctions[0].rva);
+    const auto place = reinterpret_cast<TimeFn>(image + kTimeFunctions[1].rva);
+    const auto skip = reinterpret_cast<MoveFn>(image + kTimeFunctions[2].rva);
+    const auto seek = reinterpret_cast<MoveFn>(image + kTimeFunctions[3].rva);
+    game_hooks_install_early(image);
+    for (const TimeFunction& f : kTimeFunctions) CHECK(image[f.rva] == 0xE9, "Length, position, skip and seek must be hooked");
+    CHECK(length(1) == 11.0f && place(1) == 1.0f && skip(1, 15.0f) == 0 && seek(1, 60.0f) == 0,
+          "Under the hooks the title's own functions still answer");
+
     const auto od = game_hooks_test_api();
     const uint32_t st = kOnDemandStationHash;
     for (const auto& ep : eps) CHECK(od.locked(st, episode_track_hash(ep.index)) == 0, "Our episodes must not be locked");
@@ -74,6 +129,9 @@ int main(int argc, char** argv) {
     CHECK(track == episode_track_hash(5), "The menu sees the picked episode as the current one");
     game_hooks_set_playback(4, 30.0, 600);
     CHECK(od.duration(st) == 600.0f && od.position(st) == 30.0f, "The menu sees our length and position");
+    CHECK(length(st) == 600.0f && place(st) == 30.0f && skip(st, 0.0f) == 1, "And so does the title, through the hooks");
+    SeekRequest none;
+    game_hooks_consume_seek(none);
     SeekRequest mv;
     CHECK(od.skip(st, 15.0f) == 1 && game_hooks_consume_seek(mv) && !mv.absolute && mv.seconds == 15.0f, "Skipping reaches the player");
     CHECK(od.seek(st, 90.0f) == 1 && game_hooks_consume_seek(mv) && mv.absolute && mv.seconds == 90.0f, "Seeking reaches the player");

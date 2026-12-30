@@ -16,7 +16,7 @@ You need your own copy of the base title. This repository contains none of its f
 - **Streaming and resume:** plays the audio from YouTube and remembers your episode and position.
 - **Two loaders:** works with VISE (ABI 1.1 or newer) and ViceHook.
 
-**Status: v1.4.3**, for title build 1.0.2.1. The podcast is in the game's own On Demand menu, and an episode starts within a second once its address is known (looked up in the background after the game starts).
+**Status: v1.4.4**, for title build 1.0.2.1. The podcast is in the game's own On Demand menu, and an episode starts within a second once its address is known (looked up in the background after the game starts).
 
 ## Installation
 
